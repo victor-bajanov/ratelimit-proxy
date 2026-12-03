@@ -6,6 +6,7 @@ struct MenuBarLabel: View {
     @State private var poller = Poller.shared
 
     var body: some View {
+        let _ = RenderCount.menuBarLabelBodies += 1
         Image(nsImage: LabelRenderer.image(
             store: poller.store,
             metric: poller.settings.sparklineMetric,

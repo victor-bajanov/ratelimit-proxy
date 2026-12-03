@@ -6,6 +6,16 @@ struct PanelView: View {
     @State private var poller = Poller.shared
     @AppStorage(SettingsKey.chartRange) private var chartRangeRaw = ChartRange.default.rawValue
     @State private var showSettings = false
+    /// Whether the panel's window is on screen. While it is hidden the panel
+    /// draws `frozen` and never reads the live store, so polls don't redraw it.
+    @State private var visible = true
+    @State private var frozen = Frozen(store: SampleStore(), lastError: nil, now: Date())
+
+    private struct Frozen {
+        var store: SampleStore
+        var lastError: String?
+        var now: Date
+    }
 
     static let clock = Date.VerbatimFormatStyle(
         format: "\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits)",
@@ -14,9 +24,13 @@ struct PanelView: View {
     private var range: ChartRange { ChartRange(stored: chartRangeRaw) }
 
     var body: some View {
-        let now = Date()
+        // Short-circuit: a hidden panel must not touch poller.store, or every
+        // poll would invalidate it and rebuild all the charts.
+        let store = visible ? poller.store : frozen.store
+        let lastError = visible ? poller.lastError : frozen.lastError
+        let now = visible ? Date() : frozen.now
         VStack(alignment: .leading, spacing: 10) {
-            header
+            header(status: store.status, lastError: lastError)
             Picker("Range", selection: Binding(
                 get: { range },
                 set: { r in chartRangeRaw = r.rawValue })) {
@@ -33,7 +47,7 @@ struct PanelView: View {
             .pickerStyle(.menu)
 
             ForEach(MetricGroup.allCases) { group in
-                GroupChart(group: group, store: poller.store, range: range, now: now)
+                GroupChart(group: group, store: store, range: range, now: now)
             }
 
             if showSettings {
@@ -55,10 +69,17 @@ struct PanelView: View {
         }
         .padding(12)
         .frame(width: 380)
+        .background(WindowVisibilityReader { onScreen in
+            guard onScreen != visible else { return }
+            if !onScreen {
+                frozen = Frozen(store: poller.store, lastError: poller.lastError, now: Date())
+            }
+            visible = onScreen
+        })
     }
 
-    @ViewBuilder private var header: some View {
-        switch poller.store.status {
+    @ViewBuilder private func header(status: ConnectionStatus, lastError: String?) -> some View {
+        switch status {
         case .live(let updated):
             Text("Live · updated \(updated.formatted(Self.clock))")
                 .font(.caption).foregroundStyle(.secondary)
@@ -67,7 +88,7 @@ struct PanelView: View {
                 Label("Proxy unreachable since \(since.formatted(Self.clock))",
                       systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.red)
-                if let err = poller.lastError {
+                if let err = lastError {
                     Text(err).font(.caption).foregroundStyle(.secondary)
                 }
                 Text(poller.settings.endpoint.absoluteString)

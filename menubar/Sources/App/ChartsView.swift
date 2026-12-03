@@ -1,6 +1,13 @@
 import Charts
 import SwiftUI
 
+/// Counts view rebuilds, so the panel test can check that a hidden panel
+/// stays idle while the menu-bar sparkline keeps updating.
+@MainActor enum RenderCount {
+    static var groupChartBodies = 0
+    static var menuBarLabelBodies = 0
+}
+
 /// One chart for a metric group over the selected range.
 struct GroupChart: View {
     let group: MetricGroup
@@ -19,6 +26,7 @@ struct GroupChart: View {
     }
 
     var body: some View {
+        let _ = RenderCount.groupChartBodies += 1
         let from = now.addingTimeInterval(-range.seconds)
         let points = store.points(for: group.metrics, since: from)
         let counts = Dictionary(grouping: points, by: \.seriesKey).mapValues(\.count)
