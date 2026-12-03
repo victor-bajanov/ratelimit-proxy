@@ -83,8 +83,9 @@ offline and waiting states, and launches the app for 3 seconds against an
 unused port, so it never touches the proxy on :8787 or your saved settings.
 
 `leak-test.sh` hosts the real panel in a window and feeds it fake polls. It
-checks that a hidden panel doesn't redraw its charts, and that the panel is
-live again once reopened. The dismissed panel stays in memory, and before this
+checks that a hidden panel doesn't redraw its charts, that the menu-bar
+sparkline still updates on every poll meanwhile, and that the panel is live
+again once reopened. The dismissed panel stays in memory, and before this
 check existed it redrew all five charts on every poll. Swift Charts sometimes
 holds on to memory on each redraw, which once grew the app to 5 GB in a week.
 

@@ -29,6 +29,7 @@ func check(_ ok: Bool, _ msg: String) {
 @MainActor
 struct Harness {
     let window: NSWindow
+    let label: NSWindow
     var clock = Date()
     var tick = 0
 
@@ -37,6 +38,12 @@ struct Harness {
                           styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: PanelView())
+        // The menu-bar sparkline, standing in for the status item.
+        label = NSWindow(contentRect: NSRect(x: 650, y: 200, width: 120, height: 22),
+                         styleMask: [.borderless], backing: .buffered, defer: false)
+        label.isReleasedWhenClosed = false
+        label.contentView = NSHostingView(rootView: MenuBarLabel())
+        label.orderFront(nil)
     }
 
     /// One fake poll with changing values, five seconds after the last.
@@ -48,6 +55,7 @@ struct Harness {
         Poller.shared.store.record(RatesSnapshot(values: values), at: clock, pollInterval: 5)
         pump(0.03)
         if window.isVisible { window.displayIfNeeded() }
+        label.displayIfNeeded()
     }
 
     mutating func polls(_ n: Int) { for _ in 0..<n { poll() } }
@@ -71,9 +79,12 @@ func run() {
     h.window.orderOut(nil)
     pump(1.0)
     before = RenderCount.groupChartBodies
+    let labelBefore = RenderCount.menuBarLabelBodies
     h.polls(100)
     check(RenderCount.groupChartBodies == before,
           "hidden panel does not redraw its charts (\(RenderCount.groupChartBodies - before) chart redraws over 100 polls)")
+    check(RenderCount.menuBarLabelBodies - labelBefore >= 100,
+          "menu-bar sparkline still redraws on each poll while the panel is hidden (\(RenderCount.menuBarLabelBodies - labelBefore) over 100 polls)")
 
     before = RenderCount.groupChartBodies
     h.window.orderFront(nil)

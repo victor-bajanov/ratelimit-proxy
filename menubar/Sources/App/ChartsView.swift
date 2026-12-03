@@ -1,9 +1,11 @@
 import Charts
 import SwiftUI
 
-/// Counts chart rebuilds, so the panel test can check a hidden panel stays idle.
+/// Counts view rebuilds, so the panel test can check that a hidden panel
+/// stays idle while the menu-bar sparkline keeps updating.
 @MainActor enum RenderCount {
     static var groupChartBodies = 0
+    static var menuBarLabelBodies = 0
 }
 
 /// One chart for a metric group over the selected range.
