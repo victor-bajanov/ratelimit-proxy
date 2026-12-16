@@ -30,7 +30,10 @@ runs locally and so is already in the proxy's database.
 
 Routine runs never appear in GET /v1/sessions; they are listed per routine at
 GET /v1/code/sessions?trigger_id=X (routines at /v1/code/triggers, which needs
-the ccr-triggers beta).
+the ccr-triggers beta). Claude Duet's routines (morning brief, heartbeat) are
+not in that list either; `week` reads their ids from
+~/.claude/ratelimit-proxy/duet-triggers and reports their runs as kind "duet",
+which Duet's weekly promotional credit pays for before the plan.
 
 Authenticates with Claude Code's own OAuth login from the macOS keychain. The
 token goes to curl on stdin, so it is never in argv or in anything written out.
@@ -140,6 +143,32 @@ def routine_runs(get, since: datetime) -> list[dict]:
     return out
 
 
+def duet_runs(get, trigger_ids, since: datetime) -> list[dict]:
+    """Run sessions of Claude Duet's routines (morning brief, heartbeat) active
+    at or after `since`. Duet creates them on its own surface ("hearth") and
+    GET /v1/code/triggers does not list them, so they are named by id."""
+    out = []
+    for tid in trigger_ids:
+        for rows in _cursor_pages(get, f"/v1/code/sessions?trigger_id={tid}&limit=100"):
+            for r in rows:
+                if (r.get("last_event_at") or "") >= _iso(since):
+                    out.append({"id": "session_" + r["id"].removeprefix("cse_"),
+                                "title": r.get("title"), "routine": tid})
+    return out
+
+
+DUET_TRIGGERS_FILE = os.path.expanduser("~/.claude/ratelimit-proxy/duet-triggers")
+
+
+def read_duet_triggers(path: str = DUET_TRIGGERS_FILE) -> list[str]:
+    """Trigger ids, one per line; # starts a comment. No file, no ids."""
+    try:
+        lines = open(path).read().splitlines()
+    except FileNotFoundError:
+        return []
+    return [ln.split("#")[0].strip() for ln in lines if ln.split("#")[0].strip()]
+
+
 def cloud_sessions_since(get, since: datetime) -> list[dict]:
     """anthropic_cloud sessions updated at or after `since`. Bridge (Remote
     Control) sessions run locally, so the proxy already has them."""
@@ -182,17 +211,45 @@ class Turn:
     credits: dict[str, int]  # model -> plan credits for this turn
 
 
+USAGE_KEYS = ("inputTokens", "outputTokens", "cacheCreationInputTokens", "cacheReadInputTokens")
+
+
+def _model(key: str, mu: dict) -> str:
+    """The priced model name: canonicalModel, else the key less a context
+    suffix such as [1m]."""
+    return mu.get("canonicalModel") or key.split("[")[0]
+
+
 def turns(events: list[dict]) -> list[Turn]:
-    """One Turn per `result` event, priced per model with the proxy's formula."""
+    """One Turn per `result` event, priced per model with the proxy's formula.
+
+    Most sessions give each turn's usage in `model_usage_since_last_result`.
+    Claude Duet's sessions leave that empty and carry only running totals in
+    `modelUsage`; a turn is then the change since the previous result."""
     out = []
+    running: dict[str, dict] = {}
     for e in events:
         if e.get("type") != "result":
             continue
         priced = {}
-        for model, mu in (e.get("model_usage_since_last_result") or {}).items():
-            priced[model] = credits(model, mu.get("inputTokens", 0), mu.get("outputTokens", 0),
-                                    mu.get("cacheCreationInputTokens", 0),
-                                    mu.get("cacheReadInputTokens", 0))
+        totals = {_model(m, mu): {k: int(mu.get(k) or 0) for k in USAGE_KEYS}
+                  for m, mu in (e.get("modelUsage") or {}).items()}
+        per_turn = e.get("model_usage_since_last_result")
+        if per_turn:
+            usage = {_model(m, mu): {k: mu.get(k, 0) for k in USAGE_KEYS} for m, mu in per_turn.items()}
+        else:
+            usage = {}
+            for name, tot in totals.items():
+                prev = running.get(name, {})
+                if any(tot[k] < prev.get(k, 0) for k in USAGE_KEYS):
+                    prev = {}  # the totals fell: the session restarted, count afresh
+                delta = {k: tot[k] - prev.get(k, 0) for k in USAGE_KEYS}
+                if any(delta.values()):
+                    usage[name] = delta
+        running.update(totals)
+        for model, u in usage.items():
+            priced[model] = credits(model, u["inputTokens"], u["outputTokens"],
+                                    u["cacheCreationInputTokens"], u["cacheReadInputTokens"])
         out.append(Turn(_ts(e["created_at"]), priced))
     return out
 
@@ -221,11 +278,13 @@ def segment_tally(ts: list[Turn], cuts: list[datetime]) -> list[dict[str, int]]:
 
 
 def week_report(get, since: datetime, splits: list[datetime] = (),
-                until: datetime | None = None, fetch=None) -> dict:
+                until: datetime | None = None, fetch=None, duet_triggers=()) -> dict:
     """Credits by model for every off-machine session in [since, until), binned
     at `splits` (e.g. a banked reset): cloud sessions from /v1/sessions plus
     routine runs, which that listing omits. A session in both is listed once,
-    as cloud. Turns outside [since, until) are dropped.
+    as cloud. Claude Duet's routine runs, from `duet_triggers`, are kind
+    "duet": its weekly promotional credit pays for them before the plan does.
+    Turns outside [since, until) are dropped.
 
     -> {"sessions": [{id, title, kind, bins}], "totals": {kind: bins}}"""
     fetch = fetch or fetch_events
@@ -234,6 +293,8 @@ def week_report(get, since: datetime, splits: list[datetime] = (),
         found[s["id"]] = {"id": s["id"], "title": s.get("title"), "kind": "cloud"}
     for r in routine_runs(get, since):
         found.setdefault(r["id"], {"id": r["id"], "title": r["title"], "kind": "routine"})
+    for r in duet_runs(get, duet_triggers, since):
+        found.setdefault(r["id"], {"id": r["id"], "title": r["title"], "kind": "duet"})
     nbins = len(splits) + 1
     totals: dict[str, list[dict[str, int]]] = {}
     for s in found.values():
@@ -354,7 +415,7 @@ def cmd_week(args):
     since = _when(args.since)
     splits = sorted(_when(x) for x in args.split or [])
     until = _when(args.until) if args.until else None
-    rep = week_report(make_get(), since, splits, until)
+    rep = week_report(make_get(), since, splits, until, duet_triggers=read_duet_triggers())
     edges = [since, *splits, until]
     labels = [f"{_local(a)} -> {_local(b) if b else 'now'}" for a, b in zip(edges, edges[1:])]
 
