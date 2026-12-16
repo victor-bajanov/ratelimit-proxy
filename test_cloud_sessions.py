@@ -111,6 +111,65 @@ def test_turns_price_each_model_with_the_proxys_credit_formula():
         "claude-haiku-5-5": proxy.credits("claude-haiku-5-5", 200_000, 10_000, 0, 0)}
 
 
+def cumulative(ts, usage):
+    """A Duet-style `result` event: running totals per model in `modelUsage`, keyed
+    by the configured model (with a context suffix), and no per-turn split."""
+    return {"type": "result", "created_at": ts, "model_usage_since_last_result": None,
+            "modelUsage": {
+                m + "[1m]": {"inputTokens": i, "cacheCreationInputTokens": cw,
+                             "cacheReadInputTokens": cr, "outputTokens": o,
+                             "canonicalModel": m, "costUSD": "8.1"}
+                for m, (i, cw, cr, o) in usage.items()}}
+
+
+def test_turns_price_the_change_in_running_model_usage_when_there_is_no_per_turn_split():
+    events = [
+        {"type": "result", "created_at": "2026-12-15T08:45:16Z",
+         "model_usage_since_last_result": None, "modelUsage": {}},  # empty opening result
+        cumulative("2026-12-15T08:47:36Z", {"claude-opus-5-5": (41, 158_027, 3_421_431, 11_878)}),
+        cumulative("2026-12-15T09:10:00Z", {"claude-opus-5-5": (50, 160_027, 3_621_431, 12_878)}),
+    ]
+    t = cs.turns(events)
+    assert [x.credits for x in t] == [
+        {},
+        {"claude-opus-5-5": proxy.credits("claude-opus-5-5", 41, 11_878, 158_027, 3_421_431)},
+        {"claude-opus-5-5": proxy.credits("claude-opus-5-5", 9, 1_000, 2_000, 200_000)}]
+
+
+def both(ts, turn, total):
+    """A cloud `result` event carrying the per-turn split and the running totals."""
+    e = result(ts, turn)
+    e["modelUsage"] = cumulative(ts, total)["modelUsage"]
+    return e
+
+
+def test_a_result_without_the_per_turn_split_counts_only_the_change_since_the_last_total():
+    events = [
+        both("2026-12-12T13:03:37Z", {"claude-opus-5-5": (1, 100, 1000, 10)},
+             {"claude-opus-5-5": (1, 100, 1000, 10)}),
+        both("2026-12-12T13:06:14Z", {"claude-opus-5-5": (1, 50, 500, 5)},
+             {"claude-opus-5-5": (2, 150, 1500, 15)}),
+        cumulative("2026-12-12T13:08:00Z", {"claude-opus-5-5": (3, 170, 1700, 25)}),
+    ]
+    assert cs.turns(events)[2].credits == {
+        "claude-opus-5-5": proxy.credits("claude-opus-5-5", 1, 10, 20, 200)}
+
+
+def test_running_totals_that_fall_mean_a_restart_and_count_whole():
+    events = [
+        cumulative("2026-12-12T13:00:00Z", {"claude-opus-5-5": (5, 500, 5000, 50)}),
+        cumulative("2026-12-12T14:00:00Z", {"claude-opus-5-5": (1, 40, 400, 4)}),  # process restarted
+    ]
+    assert cs.turns(events)[1].credits == {
+        "claude-opus-5-5": proxy.credits("claude-opus-5-5", 1, 4, 40, 400)}
+
+
+def test_turns_strip_a_context_suffix_when_there_is_no_canonical_model():
+    ev = cumulative("2026-12-15T08:47:36Z", {"claude-opus-5-5": (1, 2, 3, 4)})
+    del ev["modelUsage"]["claude-opus-5-5[1m]"]["canonicalModel"]
+    assert cs.turns([ev])[0].credits == {"claude-opus-5-5": proxy.credits("claude-opus-5-5", 1, 4, 2, 3)}
+
+
 def test_tally_splits_credits_by_model_either_side_of_since():
     since = datetime(2026, 11, 17, 15, tzinfo=timezone.utc)
     t = cs.tally(cs.turns(EVENTS), since=since)
@@ -241,6 +300,42 @@ def test_week_report_covers_cloud_sessions_and_routine_runs_binned_by_split():
     assert r["bins"] == [{}, {"claude-opus-5-5": proxy.credits("claude-opus-5-5", 0, 1_000, 100_000, 0)}]
     assert rep["totals"]["routine"][1] == r["bins"][1]
     assert rep["totals"]["cloud"][0] == {"claude-fable-5-2": fable2}
+
+
+def test_duet_runs_come_from_named_triggers_the_routine_list_leaves_out():
+    since = datetime(2026, 12, 8, 15, tzinfo=timezone.utc)
+    api = CursorAPI({
+        "/v1/code/sessions?trigger_id=trig_brief&limit=100": [
+            [{"id": "cse_B1", "title": "⚡ Morning brief", "last_event_at": "2026-12-15T14:30:00Z"}],
+            [{"id": "cse_B0", "title": "⚡ Morning brief", "last_event_at": "2026-12-01T14:30:00Z"}]]})
+    runs = cs.duet_runs(api, ["trig_brief"], since)
+    assert [(r["id"], r["title"]) for r in runs] == [("session_B1", "⚡ Morning brief")]
+
+
+def test_week_report_lists_duet_runs_as_their_own_kind():
+    since = datetime(2026, 12, 8, 15, tzinfo=timezone.utc)
+    sessions = FakeAPI("/v1/sessions", {None: ([{"id": "x", "environment_kind": "bridge",
+                                                  "updated_at": "2026-12-15T00:00:00Z"}], False)})
+    cursor = CursorAPI({
+        "/v1/code/triggers?limit=100": [[]],
+        "/v1/code/sessions?trigger_id=trig_hb&limit=100": [[
+            {"id": "cse_H", "title": "⚡ Heartbeat", "last_event_at": "2026-12-15T08:47:36Z"}]]})
+
+    def get(path):
+        return (sessions if path.startswith("/v1/sessions") else cursor)(path)
+
+    ev = [cumulative("2026-12-15T08:47:36Z", {"claude-opus-5-5": (41, 158_027, 3_421_431, 11_878)})]
+    rep = cs.week_report(get, since, duet_triggers=["trig_hb"], fetch=lambda g, sid: ev)
+    assert [(s["id"], s["kind"]) for s in rep["sessions"]] == [("session_H", "duet")]
+    assert rep["totals"]["duet"] == [
+        {"claude-opus-5-5": proxy.credits("claude-opus-5-5", 41, 11_878, 158_027, 3_421_431)}]
+
+
+def test_duet_triggers_are_read_one_per_line_ignoring_blanks_and_comments(tmp_path):
+    f = tmp_path / "duet-triggers"
+    f.write_text("# Claude Duet routines\ntrig_a  # morning brief\n\ntrig_b\n")
+    assert cs.read_duet_triggers(str(f)) == ["trig_a", "trig_b"]
+    assert cs.read_duet_triggers(str(tmp_path / "missing")) == []
 
 
 if __name__ == "__main__":
