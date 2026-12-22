@@ -338,5 +338,13 @@ def test_duet_triggers_are_read_one_per_line_ignoring_blanks_and_comments(tmp_pa
     assert cs.read_duet_triggers(str(tmp_path / "missing")) == []
 
 
+def test_turns_are_priced_at_the_promo_in_force_when_they_ended():
+    usage = {"claude-sonnet-5-6": (0, 0, 0, 150_000)}
+    before, during = cs.turns([result("2026-12-21T18:59:59Z", usage),
+                               result("2026-12-21T19:00:00Z", usage)])
+    assert before.credits == {"claude-sonnet-5-6": 2 * during.credits["claude-sonnet-5-6"]}
+    assert during.credits["claude-sonnet-5-6"] > 0
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))

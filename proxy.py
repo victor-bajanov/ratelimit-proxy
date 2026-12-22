@@ -131,9 +131,11 @@ RESPONSE_HOP = HOP - {"content-length"}
 LIST_PRICE = {"claude-fable-5": (10, 50), "claude-fable-5-1": (10, 50),
               "claude-mythos-5-1": (10, 50),
               "claude-fable-5-2": (8, 40), "claude-mythos-5-2": (8, 40),
-              "claude-opus-5-5": (4, 20), "claude-opus-5": (5, 25),
+              "claude-opus-5-6": (4, 20), "claude-opus-5-5": (4, 20),
+              "claude-opus-5": (5, 25),
               "claude-opus-4-8": (5, 25), "claude-opus-4-7": (5, 25),
-              "claude-sonnet-5-5": (2, 10), "claude-sonnet-5": (2, 10),
+              "claude-sonnet-5-6": (2, 10), "claude-sonnet-5-5": (2, 10),
+              "claude-sonnet-5": (2, 10),
               "claude-sonnet-4-6": (3, 15), "claude-haiku-4-5-20251001": (1, 5),
               "claude-haiku-4-5": (1, 5), "claude-haiku-5-5": (0.1, 0.5)}
 # Credits per Mtok, mirroring sched.py: list price, except Opus 5.5, metered
@@ -141,17 +143,33 @@ LIST_PRICE = {"claude-fable-5": (10, 50), "claude-fable-5-1": (10, 50),
 # like Fable) on the same meters and against the Fable-scoped meter, which is
 # half the weekly cap; the first Max 5x week run to the cap (28 Oct) read
 # 0.61x. 0.60 is the round figure both sit beside.
-PRICE = {**LIST_PRICE, "claude-opus-5-5": (2.4, 12)}
+# Opus 5.6 at 0.60x is provisional: assumed to match 5.5, not yet fitted.
+PRICE = {**LIST_PRICE, "claude-opus-5-6": (2.4, 12),
+         "claude-opus-5-5": (2.4, 12)}
 # Models priced higher once the prompt (input + cache writes + cache reads)
 # passes a size: model -> (prompt tokens, $/Mtok in, $/Mtok out).
 LONG_PROMPT_PRICE = {"claude-haiku-5-5": (100_000, 0.5, 2.5)}
+# Spells when plan usage of every model counts at a fraction of its usual rate:
+# (start, end, rate), end exclusive. Holiday 2026: 21 Dec 11:00 to 3 Jan 16:00
+# PT, support.claude.com/en/articles/19096155 (may be ended early).
+PROMOS = (
+    (int(datetime(2026, 12, 21, 19, tzinfo=timezone.utc).timestamp()),
+     int(datetime(2027, 1, 4, 0, tzinfo=timezone.utc).timestamp()), 0.5),
+)
+
+
+def promo_rate(ts: float | None) -> float:
+    """The fraction of its usual rate that usage at `ts` counts for."""
+    return next((rate for start, end, rate in PROMOS
+                 if ts is not None and start <= ts < end), 1)
 
 
 def credits(model: str, inp: int, out: int, cache_write: int,
-            cache_read: int = 0) -> int:
+            cache_read: int = 0, at: float | None = None) -> int:
     """Plan credits for one request. Unknown models cost nothing we can price.
 
-    Cache reads are free; they count only toward a long-prompt price tier."""
+    Cache reads are free; they count only toward a long-prompt price tier. `at`
+    is when the request ran, for any promo in force; without it, no promo."""
     price = PRICE.get(model)
     if not price:
         return 0
@@ -159,7 +177,8 @@ def credits(model: str, inp: int, out: int, cache_write: int,
     tier = LONG_PROMPT_PRICE.get(model)
     if tier and inp + cache_write + cache_read > tier[0]:
         pin, pout = tier[1], tier[2]
-    return math.ceil((inp + cache_write) * pin * 2 / 15 + out * pout * 2 / 15)
+    return math.ceil(((inp + cache_write) * pin * 2 / 15 + out * pout * 2 / 15)
+                     * promo_rate(at))
 
 
 # --------------------------------------------------------------------------- #
@@ -1464,9 +1483,10 @@ class Rates:
 
     TOKENS = ("input", "output", "cache_write", "cache_read")
 
-    def __init__(self, window: float = 60, clock=time.monotonic):
+    def __init__(self, window: float = 60, clock=time.monotonic, wall=time.time):
         self.window = window
         self._clock = clock
+        self._wall = wall  # calendar time, for the promo in force
         self._lock = threading.Lock()
         self._started: collections.deque = collections.deque()
         self._finished: collections.deque = collections.deque()  # (ts, usage)
@@ -1496,7 +1516,8 @@ class Rates:
             in_flight = self._in_flight
         tokens = {name: sum(u[i + 1] for u in usages)
                   for i, name in enumerate(self.TOKENS)}
-        tokens["credits"] = sum(credits(*u) for u in usages if u[0])
+        now = self._wall()
+        tokens["credits"] = sum(credits(*u, at=now) for u in usages if u[0])
         return {
             "window_s": self.window,
             "in_flight": in_flight,
@@ -2406,7 +2427,8 @@ def usage(args):
     for row in rows:
         agg = per[row["model"]]
         cost = credits(row["model"], row["input_tokens"], row["output_tokens"],
-                       row["cache_creation_tokens"], row["cache_read_tokens"] or 0)
+                       row["cache_creation_tokens"], row["cache_read_tokens"] or 0,
+                       at=row["ts"])
         agg[0] += 1
         agg[1] += cost
         agg[2] += row["input_tokens"]
@@ -2603,11 +2625,12 @@ def _oi(row) -> float | None:
 
 def _credits_between(conn, t0: int, t1: int) -> int:
     rows = conn.execute(
-        "SELECT model, input_tokens i, output_tokens o, cache_creation_tokens c, "
+        "SELECT ts, model, input_tokens i, output_tokens o, cache_creation_tokens c, "
         "cache_read_tokens r "
         "FROM requests WHERE model IS NOT NULL AND model != '' "
         "AND ts > ? AND ts <= ?", (t0, t1))
-    return sum(credits(r["model"], r["i"], r["o"], r["c"], r["r"] or 0) for r in rows)
+    return sum(credits(r["model"], r["i"], r["o"], r["c"], r["r"] or 0, at=r["ts"])
+               for r in rows)
 
 
 def _shifts(conn, cap: float | None = None, since: int = 0):

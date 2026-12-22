@@ -757,12 +757,15 @@ def test_open_fds_counts_a_new_descriptor(tmp_path):
     # the same meters and the Fable-scoped meter, then against the first
     # Max 5x week run to the cap (28 Oct 2026), which read 0.61x.
     ("claude-opus-5-5", 320_000, 1_600_000),
+    # Provisional: assumed to be metered like 5.5, not yet fitted.
+    ("claude-opus-5-6", 320_000, 1_600_000),
     ("claude-sonnet-5-5", 266_667, 1_333_334),  # $2 / $10
+    ("claude-sonnet-5-6", 266_667, 1_333_334),  # $2 / $10
     ("claude-mythos-5-1", 1_333_334, 6_666_667),  # $10 / $50, as Fable
     ("claude-fable-5-2", 1_066_667, 5_333_334),  # $8 / $40, cheaper than 5.1
     ("claude-mythos-5-2", 1_066_667, 5_333_334),  # $8 / $40, as Fable 5.2
 ])
-def test_credits_prices_the_5_5_models(model, per_mtok_in, per_mtok_out):
+def test_credits_prices_the_5_x_models(model, per_mtok_in, per_mtok_out):
     assert proxy.credits(model, 1_000_000, 0, 0) == per_mtok_in
     assert proxy.credits(model, 0, 0, 1_000_000) == per_mtok_in, "cache writes at input rate"
     assert proxy.credits(model, 0, 1_000_000, 0) == per_mtok_out
@@ -794,6 +797,39 @@ def test_credits_between_counts_cache_reads_toward_the_long_prompt_tier(tmp_path
 
 def test_credits_ignores_cache_reads_for_untiered_models():
     assert proxy.credits("claude-opus-5-5", 1_000_000, 0, 0, cache_read=5_000_000) == 320_000
+
+
+def test_holiday_promo_halves_every_model_between_its_start_and_end():
+    for model in proxy.PRICE:
+        full = proxy.credits(model, 2_000_000, 2_000_000, 0)
+        assert proxy.credits(model, 2_000_000, 2_000_000, 0, at=PROMO_START - 1) == full
+        assert proxy.credits(model, 2_000_000, 2_000_000, 0, at=PROMO_START) == \
+            pytest.approx(full / 2, abs=1)
+        assert proxy.credits(model, 2_000_000, 2_000_000, 0, at=PROMO_END - 1) == \
+            pytest.approx(full / 2, abs=1)
+        assert proxy.credits(model, 2_000_000, 2_000_000, 0, at=PROMO_END) == full
+
+
+def _promo_db(path):
+    conn = proxy.connect(path)
+    conn.executemany(
+        "INSERT INTO requests (ts, model, input_tokens, output_tokens, "
+        "cache_creation_tokens, cache_read_tokens) VALUES (?, 'claude-sonnet-5', ?, 0, 0, 0)",
+        [(PROMO_START - 10, 1_500_000), (PROMO_START + 10, 1_500_000)])
+    conn.commit()
+    return conn
+
+
+def test_credits_between_prices_each_request_at_its_own_time(tmp_path):
+    with _promo_db(tmp_path / "r.db") as conn:
+        assert proxy._credits_between(conn, 0, PROMO_END) == 400_000 + 200_000
+
+
+def test_usage_prices_each_request_at_its_own_time(tmp_path, monkeypatch, capsys):
+    _promo_db(tmp_path / "r.db").close()
+    monkeypatch.setattr(proxy, "_since", lambda days: 0)
+    assert proxy.usage(SimpleNamespace(db=tmp_path / "r.db", days=1)) == 0
+    assert "TOTAL: 600,000 credits" in capsys.readouterr().out
 
 
 if __name__ == "__main__":
@@ -1110,6 +1146,11 @@ def prompt_env(plain_server, config_now, tmp_path, monkeypatch):
     upstream.server.server_close()
 
 
+# Holiday promo: 21 Dec 2026 11:00 PST to 3 Jan 2027 16:00 PST.
+PROMO_START = 1_797_879_600
+PROMO_END = 1_799_020_800
+
+
 class _Clock:
     def __init__(self, now=1000.0):
         self.now = now
@@ -1120,7 +1161,7 @@ class _Clock:
 
 def test_rates_count_starts_and_finishes_over_the_window():
     clock = _Clock()
-    rates = proxy.Rates(window=60, clock=clock)
+    rates = proxy.Rates(window=60, clock=clock, wall=lambda: PROMO_START - 1)
     for _ in range(3):
         rates.start()
     rates.finish(("claude-sonnet-5", 10, 20, 30, 40))
@@ -1151,7 +1192,16 @@ def test_rates_forget_what_fell_out_of_the_window():
     assert snap["in_flight"] == 1  # in flight is a level, not a windowed count
 
 
-def test_rates_endpoint_reports_proxied_traffic(prompt_env):
+def test_rates_credits_follow_the_promo_in_force():
+    rates = proxy.Rates(window=60, clock=_Clock(), wall=lambda: PROMO_START)
+    rates.start()
+    rates.finish(("claude-sonnet-5", 1_000, 2_000, 0, 0))
+    assert rates.snapshot()["tokens"]["credits"] == \
+        proxy.credits("claude-sonnet-5", 500, 1_000, 0, 0)
+
+
+def test_rates_endpoint_reports_proxied_traffic(prompt_env, monkeypatch):
+    monkeypatch.setattr(proxy, "PROMOS", ())  # the endpoint prices at the wall clock
     _send(prompt_env, _message())
     _send(prompt_env, _message())
     conn = http.client.HTTPConnection("127.0.0.1", prompt_env.port, timeout=5)
