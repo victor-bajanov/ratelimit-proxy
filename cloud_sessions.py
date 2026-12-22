@@ -247,10 +247,12 @@ def turns(events: list[dict]) -> list[Turn]:
                 if any(delta.values()):
                     usage[name] = delta
         running.update(totals)
+        ended = _ts(e["created_at"])
         for model, u in usage.items():
             priced[model] = credits(model, u["inputTokens"], u["outputTokens"],
-                                    u["cacheCreationInputTokens"], u["cacheReadInputTokens"])
-        out.append(Turn(_ts(e["created_at"]), priced))
+                                    u["cacheCreationInputTokens"], u["cacheReadInputTokens"],
+                                    at=ended.timestamp())
+        out.append(Turn(ended, priced))
     return out
 
 

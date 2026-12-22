@@ -182,5 +182,17 @@ def test_both_tables_print_a_p_column(capsys):
     assert shown in rows[0]
 
 
+def test_fill_halves_dollars_and_credits_during_the_holiday_promo(tmp_path):
+    start = 1_797_879_600  # 21 Dec 2026 11:00 PST
+    path = _db(tmp_path, [(start - 10, "claude-sonnet-5", 1_500_000, 0, 0, 0),
+                          (start + 10, "claude-sonnet-5", 1_500_000, 0, 0, 0)])
+    with proxy.connect(path, readonly=True) as conn:
+        requests = optime.Requests(conn)
+    iv = optime.Interval("7d", 1, start - 100, start + 100, 1, 2)
+    requests.fill(iv)
+    assert iv.dollars == pytest.approx([3 + 1.5, 0, 0, 0])
+    assert iv.credits == 400_000 + 200_000
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))

@@ -73,7 +73,7 @@ from pathlib import Path
 import numpy as np
 from scipy import stats
 
-from proxy import (DB_PATH, LIST_PRICE, LONG_PROMPT_PRICE, PRICE, connect, credits,
+from proxy import (DB_PATH, LIST_PRICE, LONG_PROMPT_PRICE, PRICE, connect, credits, promo_rate,
                    plan_at)
 
 # meter key -> (utilisation column, reset column, label)
@@ -211,11 +211,11 @@ class Requests:
             for k, v in enumerate(row):
                 counts[k] += v
             for k, v in enumerate(list_dollars(r["model"], *row)):
-                iv.dollars[k] += v
+                iv.dollars[k] += v * promo_rate(r["ts"])
             iv.credits += credits(r["model"], r["input_tokens"] or 0,
                                   r["output_tokens"] or 0,
                                   r["cache_creation_tokens"] or 0,
-                                  r["cache_read_tokens"] or 0)
+                                  r["cache_read_tokens"] or 0, at=r["ts"])
             iv.n += 1
 
 
